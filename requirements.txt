@@ -1,0 +1,6 @@
+streamlit
+python-dotenv
+pymupdf
+sentence-transformers
+qdrant-client
+google-genai
