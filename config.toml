@@ -1,0 +1,10 @@
+# Streamlit server settings for D-RAG.
+
+[server]
+# Largest single upload the browser may send, in MB.
+# Keep this at or above ingestion.MAX_PDF_SIZE_BYTES (20 MB).
+maxUploadSize = 20
+
+[browser]
+# Do not send usage statistics from the app.
+gatherUsageStats = false

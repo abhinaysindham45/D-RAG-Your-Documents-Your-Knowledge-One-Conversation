@@ -4,3 +4,5 @@ pymupdf
 sentence-transformers
 qdrant-client
 google-genai
+requests
+beautifulsoup4
