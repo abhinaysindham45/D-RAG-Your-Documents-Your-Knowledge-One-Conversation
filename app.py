@@ -1,15 +1,25 @@
 """
 app.py
 ======
-The D-RAG main page: source input, guarded analysis pipeline, summary, chatbot.
+The D-RAG main page: the brand, the source input, the analysis pipeline,
+the summary, and the chat window.
+
+Pipeline:
+  1. The user uploads PDFs or pastes a link.
+  2. The input is validated and read safely      (ingestion.py)
+  3. Hidden instructions are quarantined         (safety_guardrails.py)
+  4. Text is chunked, embedded, and stored       (rag_engine.py + Qdrant)
+  5. Gemini writes a summary                     (rag_engine.py)
+  6. The chat window answers questions           (chat_bot.py)
 
 Summary rule: the summary on screen always belongs to the input that is
 currently selected. Switching from a PDF to a URL hides the PDF summary until
-the URL is analyzed. Clicking Analyze clears the old summary before it starts.
+the URL is analyzed, and Analyze clears the old summary before it starts.
 
 Run it with:  streamlit run app.py
 """
 
+import html
 import logging
 import os
 import uuid
@@ -17,6 +27,7 @@ import uuid
 import streamlit as st
 from dotenv import load_dotenv
 
+import design
 import ingestion
 import rag_engine
 import safety_guardrails as guard
@@ -38,12 +49,12 @@ logger = logging.getLogger("drag.app")
 
 st.set_page_config(
     page_title="D-RAG",
-    page_icon="📚",
+    page_icon=design.robot_avatar_path(),   # the robot is the browser-tab icon
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-# Labels for the two input options (matching the UI design).
+# Labels for the two input options.
 SOURCE_PDF = "Upload PDF"
 SOURCE_URL = "Paste URL"
 
@@ -51,7 +62,8 @@ SOURCE_URL = "Paste URL"
 DEFAULTS = {
     "analysis": None,            # the result on screen: {"key", "document_id", "source_name", "summary"}
     "stored_document_id": None,  # newest document saved in Qdrant, kept for cleanup
-    "document_id": None,         # id the chatbot uses; set on every run below
+    "document_id": None,         # id the chat uses; set on every run below
+    "document_overview": "",     # summary text the chat uses for "what is this about?"
     "messages": [],              # chat history (used by chat_bot.py)
     "chat_timestamps": [],       # rate limiting (used by chat_bot.py)
 }
@@ -61,59 +73,10 @@ for key, value in DEFAULTS.items():
 
 
 # ============================================================
-# 2. PAGE STYLING
+# 2. STYLE
 # ============================================================
-st.markdown(
-    """
-    <style>
-    /* Centered layout: the content uses half of the screen width. */
-    .block-container {
-        width: 50vw !important;
-        max-width: 50vw !important;
-        margin: 0 auto !important;
-        padding: 35px 0 120px 0 !important;
-    }
-
-    /* Big title, 180px as in the design. */
-    div.drag-title {
-        font-size: 180px !important;
-        font-weight: 800 !important;
-        line-height: 1 !important;
-        letter-spacing: -4px !important;
-        text-align: center !important;
-        margin: 0 0 20px 0 !important;
-    }
-
-    div.drag-description {
-        font-size: 20px;
-        text-align: center;
-        margin-bottom: 30px;
-    }
-
-    /* Center the "Upload PDF / Paste URL" options. */
-    div[data-testid="stRadio"] > div {
-        justify-content: center;
-    }
-
-    /* Phones and small tablets: use most of the width and a smaller title. */
-    @media (max-width: 900px) {
-        .block-container {
-            width: 92vw !important;
-            max-width: 92vw !important;
-            padding: 25px 0 120px 0 !important;
-        }
-        div.drag-title {
-            font-size: 90px !important;
-            letter-spacing: -2px !important;
-        }
-        div.drag-description {
-            font-size: 16px;
-        }
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+# All colours, fonts, and layout rules live in design.py.
+st.markdown(design.global_css(), unsafe_allow_html=True)
 
 
 # ============================================================
@@ -124,7 +87,7 @@ try:
 except Exception:
     logger.exception("Vector database could not be opened")
     st.error(
-        "The vector database could not be opened. Check that the app can write "
+        "The local storage couldn't be opened. Check that the app can write "
         "to the qdrant_data folder, then reload the page."
     )
     st.stop()
@@ -153,60 +116,59 @@ def run_analysis(source_type, uploaded_files, url, status):
     """
     Run the full pipeline for the selected source.
     Raises IngestionError or RagError with messages that are safe to show.
-    `status` is a Streamlit status box used to report progress.
+    `status` is a Streamlit status box that tells the user what is happening.
     """
     input_key = current_input_key(source_type, uploaded_files, url)
     if input_key is None:
-        raise IngestionError("Please upload a PDF or paste a link first.")
+        raise IngestionError("Upload a PDF or paste a link first, then I can get reading.")
 
-    # Fail fast if the API key is missing, before doing any heavy work.
+    # Fail fast if the API key is missing, before any heavy work.
     rag_engine.get_gemini_client()
 
     # ---- Step 1: read the source safely ----
     if source_type == SOURCE_PDF:
         if len(uploaded_files) > ingestion.MAX_FILES_PER_UPLOAD:
             raise IngestionError(
-                f"You can upload up to {ingestion.MAX_FILES_PER_UPLOAD} PDFs at once."
+                f"That's a lot at once. Please upload up to {ingestion.MAX_FILES_PER_UPLOAD} PDFs."
             )
 
         pages = []
         for uploaded in uploaded_files:
-            status.write(f"Reading {ingestion.safe_name(uploaded.name)}...")
+            status.write(f"Opening {ingestion.safe_name(uploaded.name)}")
             pages.extend(ingestion.extract_text_from_pdf(uploaded))
 
         source_label = ", ".join(ingestion.safe_name(f.name) for f in uploaded_files)
 
     else:
-        status.write("Fetching the webpage safely...")
+        status.write("Visiting the page carefully")
         pages = ingestion.extract_text_from_url(url)
         source_label = pages[0].source
 
     # ---- Step 2: size check and chunking ----
     ingestion.enforce_text_limit(pages)
-    status.write("Splitting the text into chunks...")
+    status.write("Cutting it into bite-size pieces")
     chunks = ingestion.create_chunks(pages)
     if not chunks:
-        raise IngestionError("No readable text could be extracted from the material.")
+        raise IngestionError("I couldn't find any readable text in that material.")
 
     # ---- Step 3: quarantine hidden instructions (indirect prompt injection) ----
-    status.write("Screening for hidden instructions...")
+    status.write("Checking for hidden instructions")
     safe_chunks, quarantined = guard.screen_chunks(chunks)
     if not safe_chunks:
         raise IngestionError(
-            "Security screening blocked all readable text in this material, "
-            "so it cannot be analyzed."
+            "Every part of this material was flagged for hidden instructions, "
+            "so I can't safely read it."
         )
 
     # ---- Step 4: embeddings and storage ----
-    status.write("Creating embeddings...")
+    status.write("Building a search index")
     embeddings = rag_engine.embed_texts([chunk["text"] for chunk in safe_chunks])
 
     document_id = str(uuid.uuid4())
-    status.write("Storing vectors...")
     rag_engine.store_chunks(safe_chunks, embeddings, document_id)
 
     # ---- Step 5: summary (remove the new data if this step fails) ----
-    status.write("Writing the summary...")
+    status.write("Writing your summary")
     try:
         summary = rag_engine.generate_summary(safe_chunks)
     except Exception:
@@ -228,27 +190,20 @@ def run_analysis(source_type, uploaded_files, url, status):
 
 
 # ============================================================
-# 5. MAIN PAGE
+# 5. BRAND AND INPUT
 # ============================================================
 st.markdown(
-    '<div class="drag-title">D-RAG</div>',
-    unsafe_allow_html=True,
-)
-
-st.markdown(
-    """
-    <div class="drag-description">
-        Upload educational material or paste a link, understand it,
-        and ask questions about its contents.
-    </div>
-    """,
+    '<div class="brand-title">D<span>-</span>RAG</div>'
+    '<div class="brand-tagline">Read it. Ask it. Understand it.</div>'
+    '<p class="brand-lede">Drop in a PDF or paste a link. I\'ll read it, write you '
+    "a summary, and answer your questions, but only about what you shared.</p>",
     unsafe_allow_html=True,
 )
 
 if not os.getenv("GEMINI_API_KEY"):
-    st.warning("GEMINI_API_KEY is missing. Add it to your .env file to use D-RAG.")
+    st.warning("The Gemini key is missing from your .env file, so I can't read anything yet.")
 
-# Source selector: "Upload PDF" / "Paste URL".
+# Source choice: Upload PDF / Paste URL.
 source_type = st.radio(
     "Choose your source",
     [SOURCE_PDF, SOURCE_URL],
@@ -262,31 +217,27 @@ url = ""
 
 if source_type == SOURCE_PDF:
     uploaded_files = st.file_uploader(
-        "Upload PDF files",
+        "Drop your PDF here",
         type=["pdf"],
         accept_multiple_files=True,
         key="pdf_upload",
         help=(
             f"Up to {ingestion.MAX_FILES_PER_UPLOAD} files, "
             f"{ingestion.MAX_PDF_SIZE_BYTES // (1024 * 1024)} MB each. "
-            "Password-protected, scanned, or script-containing PDFs are not supported."
+            "Password-protected or scanned PDFs can't be read yet."
         ),
     )
-    for uploaded in uploaded_files or []:
-        st.caption(f"Selected: {guard.escape_markdown(ingestion.safe_name(uploaded.name))}")
 else:
     url = st.text_input(
-        "Website / Wikipedia / Blog URL",
-        placeholder="https://...",
+        "Paste a link",
+        placeholder="https://en.wikipedia.org/wiki/...",
         key="web_url",
         max_chars=ingestion.MAX_URL_LENGTH,
     )
 
-analyze_clicked = st.button(
-    "🚀 Analyze Document",
-    type="primary",
-    use_container_width=True,
-)
+# The Analyze button is small and sits in its own container, so CSS can size it.
+with st.container(key="analyze_wrap"):
+    analyze_clicked = st.button("Analyze", type="primary")
 
 # ---- Run the analysis when the button is clicked ----
 if analyze_clicked:
@@ -294,9 +245,9 @@ if analyze_clicked:
     st.session_state.analysis = None
 
     try:
-        with st.status("Analyzing your material...", expanded=True) as status:
+        with st.status("Reading it now...", expanded=True) as status:
             result = run_analysis(source_type, uploaded_files, url, status)
-            status.update(label="Analysis complete", state="complete", expanded=False)
+            status.update(label="All read", state="complete", expanded=False)
 
         st.session_state.analysis = {
             "key": result["key"],
@@ -307,20 +258,20 @@ if analyze_clicked:
         st.session_state.stored_document_id = result["document_id"]
         st.session_state.messages = []      # new document, new conversation
 
-        st.success("Document analyzed successfully!")
+        st.toast("Your summary is ready.")
         if result["quarantined"]:
             st.warning(
-                f"{result['quarantined']} passage(s) were excluded because they "
-                "contained hidden instructions that could manipulate the assistant."
+                f"I skipped {result['quarantined']} passage(s) that tried to give me hidden "
+                "instructions. The rest of the material is fine."
             )
 
     except (IngestionError, RagError, guard.GuardrailViolation) as error:
         # Expected problems: show the message as is.
         st.error(str(error))
     except Exception:
-        # Unexpected problems: log the details, show a calm message.
+        # Unexpected problems: log the details and show a calm message.
         logger.exception("Unexpected failure during analysis")
-        st.error("Something went wrong while analyzing. Please try again.")
+        st.error("Something unexpected happened while reading. Could you try again?")
 
 
 # ============================================================
@@ -335,8 +286,9 @@ shown = (
     else None
 )
 
-# The chatbot may only answer about the material on screen.
+# The chat may only answer about the material on screen.
 st.session_state.document_id = shown["document_id"] if shown else None
+st.session_state.document_overview = shown["summary"] if shown else ""
 
 
 # ============================================================
@@ -344,14 +296,17 @@ st.session_state.document_id = shown["document_id"] if shown else None
 # ============================================================
 if shown:
     st.divider()
-    st.subheader("Summary:")
-    st.caption(f"Source: {guard.escape_markdown(shown['source_name'])}")
+    st.markdown('<div class="section-title">Summary</div>', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="section-meta">From {html.escape(shown["source_name"])}</div>',
+        unsafe_allow_html=True,
+    )
     st.markdown(shown["summary"])
     st.divider()
-    st.caption("Click the 💬 button in the bottom-right corner to ask questions about this material.")
+    st.caption("Tap the robot in the corner to ask anything else about this material.")
 
 
 # ============================================================
-# 8. FLOATING CHATBOT
+# 8. CHAT WINDOW
 # ============================================================
 render_chatbot(answer_question=rag_engine.answer_question)
