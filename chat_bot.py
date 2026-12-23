@@ -227,7 +227,6 @@ def _ask(answer_question, question, document_id, overview):
 # ============================================================
 def render_chatbot(answer_question):
     """Draws the floating robot button and, when open, the chat window."""
-    inject_chatbot_css()
 
     # --------------------------------------------------------
     # SESSION STATE
@@ -385,23 +384,31 @@ def render_chatbot(answer_question):
     pending_question = st.session_state.chat_pending_question
 
     if pending_question:
-        # Clear the pending state first, so a rerun cannot ask it twice.
         st.session_state.chat_pending_question = None
 
         if not current_document_id:
-            st.session_state.messages.append(
-                {
-                    "role": "assistant",
-                    "content": "Analyze a document first, then I can help with questions.",
-                    "sources": [],
-                }
-            )
+            st.session_state.messages.append({
+                "role": "assistant",
+                "content": "Analyze a document first, then I can help with questions.",
+                "sources": [],
+            })
             st.rerun()
 
         st.session_state.messages.append(
             {"role": "user", "content": pending_question, "sources": []}
         )
 
-        reply = _ask(answer_question, pending_question, current_document_id, overview)
-        st.session_state.messages.append(reply)
+        reply = None
+        try:
+            reply = _ask(answer_question, pending_question, current_document_id, overview)
+        finally:
+            # This runs even when Streamlit interrupts the run, for example after
+            # another click. Without it, the question stays in the chat with no answer.
+            if reply is None:
+                reply = {
+                    "role": "assistant",
+                    "content": "That got interrupted before I could answer. Could you ask again?",
+                    "sources": [],
+                }
+            st.session_state.messages.append(reply)
         st.rerun()

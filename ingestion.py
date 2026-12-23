@@ -16,12 +16,20 @@ shown directly to the user, so it never contains stack traces or secrets.
 """
 
 import ipaddress
+import io
+import json
 import logging
 import re
+import shutil
 import socket
+import subprocess
+import tempfile
+import zipfile
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
+import docx            # python-docx: reads .docx files
 import pymupdf
 import requests
 from bs4 import BeautifulSoup
@@ -51,6 +59,23 @@ REDIRECT_CODES = {301, 302, 303, 307, 308}
 ALLOWED_PORTS = {None, 80, 443}
 JAVASCRIPT_PATTERN = re.compile(rb"/(?:JavaScript|JS)(?![A-Za-z])")
 CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# ---- Other formats and site crawling ----
+SUPPORTED_EXTENSIONS = ["pdf", "docx", "doc", "txt", "md", "csv", "json", "png", "jpg", "jpeg"]
+MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024
+MAX_DOCX_UNZIPPED_BYTES = 50 * 1024 * 1024     # guards against zip bombs
+MAX_DOCX_ENTRIES = 2000
+MAX_JSON_DEPTH = 20
+DOC_CONVERT_TIMEOUT_SECONDS = 60
+MAX_SITE_PAGES = 6                             # the pasted page plus up to 5 linked pages
+MIN_SITE_TEXT_CHARS = 200
+ZIP_SIGNATURE = b"PK\x03\x04"                  # .docx files are zip archives
+OLE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"   # old .doc files
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+JPEG_SIGNATURE = b"\xff\xd8\xff"
+SKIP_LINK_EXTENSIONS = (
+    ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".pdf",
+    ".zip", ".mp4", ".mp3", ".css", ".js", ".ico",
+)
 
 
 class IngestionError(Exception):
@@ -178,6 +203,183 @@ def extract_text_from_pdf(uploaded_file):
             "image, which is not supported yet."
         )
     return pages
+
+# ------------------------------------------------------------
+# OTHER FILE TYPES
+# ------------------------------------------------------------
+def supported_formats_help():
+    """Help text shown under the uploader."""
+    return (
+        "PDF, Word (.docx, .doc), text, Markdown, CSV, JSON, and images (PNG, JPG). "
+        f"Up to {MAX_FILES_PER_UPLOAD} files, {MAX_PDF_SIZE_BYTES // (1024 * 1024)} MB each."
+    )
+
+
+def extract_file(uploaded_file, transcribe_image):
+    """
+    Send an uploaded file to the right reader, based on its extension and its
+    file signature. `transcribe_image(data, mime_type)` is supplied by the app,
+    so this module does not depend on the AI layer.
+    """
+    name = uploaded_file.name or ""
+    extension = name.lower().rsplit(".", 1)[-1] if "." in name else ""
+    label = safe_name(name)
+
+    if extension not in SUPPORTED_EXTENSIONS:
+        raise IngestionError(f"Sorry, '{label}' is a file type I can't read yet.")
+    if extension == "pdf":
+        return extract_text_from_pdf(uploaded_file)
+
+    data = uploaded_file.getvalue()
+    if not data:
+        raise IngestionError(f"'{label}' is empty.")
+
+    is_image = extension in ("png", "jpg", "jpeg")
+    size_limit = MAX_IMAGE_SIZE_BYTES if is_image else MAX_PDF_SIZE_BYTES
+    if len(data) > size_limit:
+        raise IngestionError(
+            f"'{label}' is too large. Please keep it under {size_limit // (1024 * 1024)} MB."
+        )
+
+    if extension == "docx":
+        return _extract_docx(label, data)
+    if extension == "doc":
+        return _extract_doc(label, data)
+    if extension in ("txt", "md", "csv"):
+        return _extract_text_file(label, data)
+    if extension == "json":
+        return _extract_json(label, data)
+    return _extract_image(label, data, extension, transcribe_image)
+
+
+def _extract_text_file(label, data):
+    """Plain text, Markdown, and CSV: decoded as UTF-8."""
+    if b"\x00" in data[:4096]:
+        raise IngestionError(f"'{label}' looks like a binary file, not a text file.")
+    try:
+        text = clean_text(data.decode("utf-8-sig"))
+    except UnicodeDecodeError as error:
+        raise IngestionError(
+            f"'{label}' isn't UTF-8 text. Please save it as UTF-8 and try again."
+        ) from error
+    if not text:
+        raise IngestionError(f"'{label}' has no readable text.")
+    return [ExtractedPage(text, None, label, "FILE", None)]
+
+
+def _flatten_json(value, path, lines, depth=0):
+    """Turn nested JSON into readable 'path: value' lines."""
+    if depth > MAX_JSON_DEPTH:
+        lines.append(f"{path}: (nested too deeply to show)")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            child = f"{path}.{key}" if path else str(key)
+            _flatten_json(item, child, lines, depth + 1)
+    elif isinstance(value, list):
+        for index, item in enumerate(value, start=1):
+            _flatten_json(item, f"{path}[{index}]", lines, depth + 1)
+    else:
+        lines.append(f"{path}: {value}")
+
+
+def _extract_json(label, data):
+    try:
+        parsed = json.loads(data.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise IngestionError(f"'{label}' isn't valid JSON.") from error
+
+    lines = []
+    _flatten_json(parsed, "", lines)
+    text = clean_text("\n".join(lines))
+    if not text:
+        raise IngestionError(f"'{label}' has no readable content.")
+    return [ExtractedPage(text, None, label, "FILE", None)]
+
+
+def _extract_docx(label, data):
+    """Word .docx: check the zip archive first, then read paragraphs and tables."""
+    if not data.startswith(ZIP_SIGNATURE):
+        raise IngestionError(f"'{label}' isn't a valid Word document.")
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            infos = archive.infolist()
+            total_unzipped = sum(info.file_size for info in infos)
+            if len(infos) > MAX_DOCX_ENTRIES or total_unzipped > MAX_DOCX_UNZIPPED_BYTES:
+                raise IngestionError(f"'{label}' is too complex to read safely.")
+            names = archive.namelist()
+    except zipfile.BadZipFile as error:
+        raise IngestionError(f"'{label}' isn't a valid Word document.") from error
+
+    if "word/document.xml" not in names:
+        raise IngestionError(f"'{label}' isn't a valid Word document.")
+
+    try:
+        document = docx.Document(io.BytesIO(data))
+    except Exception as error:
+        raise IngestionError(
+            f"'{label}' could not be opened. It may be corrupted or password-protected."
+        ) from error
+
+    lines = [paragraph.text for paragraph in document.paragraphs]
+    for table in document.tables:
+        for row in table.rows:
+            lines.append(" | ".join(cell.text.strip() for cell in row.cells))
+
+    text = clean_text("\n".join(lines))
+    if not text:
+        raise IngestionError(f"No readable text was found in '{label}'.")
+    return [ExtractedPage(text, None, label, "FILE", None)]
+
+
+def _extract_doc(label, data):
+    """Old Word .doc files: converted to .docx with LibreOffice, if it is installed."""
+    if not data.startswith(OLE_SIGNATURE):
+        raise IngestionError(f"'{label}' isn't a valid .doc file.")
+
+    office = shutil.which("soffice") or shutil.which("libreoffice")
+    if not office:
+        raise IngestionError(
+            f"Old .doc files need LibreOffice on this computer. "
+            f"Please save '{label}' as .docx and try again."
+        )
+
+    with tempfile.TemporaryDirectory(prefix="drag_doc_") as workdir:
+        source = Path(workdir) / "input.doc"
+        source.write_bytes(data)
+        try:
+            # A list of arguments, never a shell string, so file names cannot inject commands.
+            subprocess.run(
+                [office, "--headless", "--norestore", "--convert-to", "docx",
+                 "--outdir", workdir, str(source)],
+                check=True,
+                capture_output=True,
+                timeout=DOC_CONVERT_TIMEOUT_SECONDS,
+            )
+        except (subprocess.SubprocessError, OSError) as error:
+            logger.warning("LibreOffice could not convert %s", label)
+            raise IngestionError(
+                f"I couldn't convert '{label}'. Please save it as .docx and try again."
+            ) from error
+
+        converted = Path(workdir) / "input.docx"
+        if not converted.exists():
+            raise IngestionError(f"I couldn't convert '{label}'. Please save it as .docx.")
+        return _extract_docx(label, converted.read_bytes())
+
+
+def _extract_image(label, data, extension, transcribe_image):
+    """PNG and JPG: the AI reads the text and describes diagrams, charts, and photos."""
+    signature = PNG_SIGNATURE if extension == "png" else JPEG_SIGNATURE
+    if not data.startswith(signature):
+        raise IngestionError(f"'{label}' isn't a valid image file.")
+
+    mime_type = "image/png" if extension == "png" else "image/jpeg"
+    text = clean_text(transcribe_image(data, mime_type))
+    if not text:
+        raise IngestionError(f"I couldn't find any text or content to read in '{label}'.")
+    return [ExtractedPage(text, None, label, "IMAGE", None)]
 
 
 # ------------------------------------------------------------
@@ -325,33 +527,79 @@ def fetch_page(url):
     raise IngestionError("The link redirected too many times.")
 
 
-def extract_text_from_url(url):
-    """Fetch a web page and return its main text as a single ExtractedPage."""
-    final_url, html_bytes = fetch_page(url)
-
-    # BeautifulSoup detects the page encoding from the bytes itself.
+def _parse_html(final_url, html_bytes):
+    """Pull the readable text and title out of one web page."""
     soup = BeautifulSoup(html_bytes, "html.parser")
 
-    # Remove non-content elements (scripts, menus, ads' containers, forms).
-    for tag in soup(
-        [
-            "script", "style", "nav", "footer", "header", "noscript",
-            "svg", "form", "iframe", "template", "object", "embed",
-        ]
-    ):
+    # Remove elements that carry no content for a reader.
+    # The header is kept, because many portfolios put the owner's name there.
+    for tag in soup(["script", "style", "noscript", "svg", "form",
+                     "iframe", "template", "object", "embed", "nav", "footer"]):
         tag.decompose()
 
-    # Prefer the article body when the page has one.
-    main = soup.find("article") or soup.find("main") or soup.body or soup
-    text = clean_text(main.get_text(separator=" ", strip=True))
-    if not text:
-        raise IngestionError("No readable text was found on this webpage.")
+    # Read the whole page body, not just the first <article>.
+    # One text item per line keeps each project card separate.
+    body = soup.body or soup
+    text = clean_text(body.get_text(separator="\n", strip=True))
 
     title_tag = soup.find("title")
     title = clean_text(title_tag.get_text(strip=True))[:120] if title_tag else ""
     title = title or urlparse(final_url).hostname or "web page"
 
-    return [ExtractedPage(text, None, title, "WEB", final_url)]
+    return ExtractedPage(text, None, title, "WEB", final_url), soup
+
+
+def extract_text_from_site(url, max_pages=MAX_SITE_PAGES):
+    """
+    Read the pasted page, then follow links to other pages of the same website,
+    up to max_pages in total. Pages that fail are skipped. The first page must work.
+    """
+    start_url = validate_url(url)
+    start_host = urlparse(start_url).hostname.lower()
+
+    queue = [start_url]
+    seen = set()
+    pages = []
+
+    while queue and len(pages) < max_pages:
+        current = queue.pop(0)
+        marker = current.rstrip("/")
+        if marker in seen:
+            continue
+        seen.add(marker)
+
+        try:
+            final_url, html_bytes = fetch_page(current)
+        except IngestionError as error:
+            if not pages:
+                raise                      # the main page must work
+            logger.info("Skipped %s: %s", current, error)
+            continue
+
+        page, soup = _parse_html(final_url, html_bytes)
+        if page.text:
+            pages.append(page)
+
+        # Queue links that stay on the same website.
+        for anchor in soup.find_all("a", href=True):
+            link = urljoin(final_url, anchor["href"]).split("#")[0]
+            parsed = urlparse(link)
+            if parsed.scheme not in ("http", "https"):
+                continue
+            if (parsed.hostname or "").lower() != start_host:
+                continue
+            if parsed.path.lower().endswith(SKIP_LINK_EXTENSIONS):
+                continue
+            if link.rstrip("/") not in seen:
+                queue.append(link)
+
+    total_chars = sum(len(p.text) for p in pages)
+    if total_chars < MIN_SITE_TEXT_CHARS:
+        raise IngestionError(
+            "This site builds its content with JavaScript, so I can only see an empty page. "
+            "Try a page that shows its text directly, or save the page as a PDF and upload it."
+        )
+    return pages
 
 
 # ------------------------------------------------------------

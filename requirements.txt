@@ -6,3 +6,4 @@ qdrant-client
 google-genai
 requests
 beautifulsoup4
+python-docx

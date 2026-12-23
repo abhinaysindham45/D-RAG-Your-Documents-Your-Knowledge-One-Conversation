@@ -279,6 +279,12 @@ div.section-meta {
     font-size: 0.95rem;
     margin: 4px 0 18px 0;
 }
+p.caption-line {
+    color: __MUTED__;
+    font-size: 0.95rem;
+    margin: 0;
+    font-family: __DISPLAY__;  
+}
 
 /* ---------- Containers and alerts: sharp corners ---------- */
 [data-testid="stExpander"] {

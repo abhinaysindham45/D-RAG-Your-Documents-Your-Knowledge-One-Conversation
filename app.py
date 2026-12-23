@@ -23,6 +23,7 @@ import html
 import logging
 import os
 import uuid
+from urllib.parse import urlparse
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -31,7 +32,7 @@ import design
 import ingestion
 import rag_engine
 import safety_guardrails as guard
-from chat_bot import render_chatbot
+from chat_bot import inject_chatbot_css, render_chatbot
 from ingestion import IngestionError
 from rag_engine import RagError
 
@@ -55,7 +56,7 @@ st.set_page_config(
 )
 
 # Labels for the two input options.
-SOURCE_PDF = "Upload PDF"
+SOURCE_FILE = "Upload file"
 SOURCE_URL = "Paste URL"
 
 # Session state defaults.
@@ -77,6 +78,7 @@ for key, value in DEFAULTS.items():
 # ============================================================
 # All colours, fonts, and layout rules live in design.py.
 st.markdown(design.global_css(), unsafe_allow_html=True)
+inject_chatbot_css()  # the chat window has its own CSS, injected after the global CSS
 
 
 # ============================================================
@@ -101,7 +103,7 @@ def current_input_key(source_type, uploaded_files, url):
     Identify what is selected right now. Two inputs with the same key contain
     the same material. Returns None when nothing usable is selected.
     """
-    if source_type == SOURCE_PDF:
+    if source_type == SOURCE_FILE:
         if not uploaded_files:
             return None
         return ("PDF",) + tuple(
@@ -126,7 +128,7 @@ def run_analysis(source_type, uploaded_files, url, status):
     rag_engine.get_gemini_client()
 
     # ---- Step 1: read the source safely ----
-    if source_type == SOURCE_PDF:
+    if source_type == SOURCE_FILE:
         if len(uploaded_files) > ingestion.MAX_FILES_PER_UPLOAD:
             raise IngestionError(
                 f"That's a lot at once. Please upload up to {ingestion.MAX_FILES_PER_UPLOAD} PDFs."
@@ -135,14 +137,17 @@ def run_analysis(source_type, uploaded_files, url, status):
         pages = []
         for uploaded in uploaded_files:
             status.write(f"Opening {ingestion.safe_name(uploaded.name)}")
-            pages.extend(ingestion.extract_text_from_pdf(uploaded))
+            pages.extend(ingestion.extract_file(uploaded, transcribe_image=rag_engine.transcribe_image))
 
         source_label = ", ".join(ingestion.safe_name(f.name) for f in uploaded_files)
 
     else:
-        status.write("Visiting the page carefully")
-        pages = ingestion.extract_text_from_url(url)
-        source_label = pages[0].source
+        status.write("Visiting the site and its main page carefully")
+        pages = ingestion.extract_text_from_site(url)
+        page_count = len(pages)
+        source_label = (
+            f"{urlparse(url).hostname} ({page_count} page{'' if page_count == 1 else 's'})"
+        )
 
     # ---- Step 2: size check and chunking ----
     ingestion.enforce_text_limit(pages)
@@ -195,7 +200,7 @@ def run_analysis(source_type, uploaded_files, url, status):
 st.markdown(
     '<div class="brand-title">D<span>-</span>RAG</div>'
     '<div class="brand-tagline">Read it. Ask it. Understand it.</div>'
-    '<p class="brand-lede">Drop in a PDF or paste a link. I\'ll read it, write you '
+    '<p class="brand-lede">Drop in a file or paste a link. I\'ll read it, write you '
     "a summary, and answer your questions, but only about what you shared.</p>",
     unsafe_allow_html=True,
 )
@@ -206,7 +211,7 @@ if not os.getenv("GEMINI_API_KEY"):
 # Source choice: Upload PDF / Paste URL.
 source_type = st.radio(
     "Choose your source",
-    [SOURCE_PDF, SOURCE_URL],
+    [SOURCE_FILE, SOURCE_URL],
     horizontal=True,
     key="source_type",
     label_visibility="collapsed",
@@ -215,22 +220,18 @@ source_type = st.radio(
 uploaded_files = None
 url = ""
 
-if source_type == SOURCE_PDF:
+if source_type == SOURCE_FILE:
     uploaded_files = st.file_uploader(
-        "Drop your PDF here",
-        type=["pdf"],
+        "Drop your files here",
+        type=ingestion.SUPPORTED_EXTENSIONS,
         accept_multiple_files=True,
         key="pdf_upload",
-        help=(
-            f"Up to {ingestion.MAX_FILES_PER_UPLOAD} files, "
-            f"{ingestion.MAX_PDF_SIZE_BYTES // (1024 * 1024)} MB each. "
-            "Password-protected or scanned PDFs can't be read yet."
-        ),
+        help=ingestion.supported_formats_help(),
     )
 else:
     url = st.text_input(
         "Paste a link",
-        placeholder="https://en.wikipedia.org/wiki/...",
+        placeholder="https://youe-site.com/...",
         key="web_url",
         max_chars=ingestion.MAX_URL_LENGTH,
     )
@@ -303,7 +304,14 @@ if shown:
     )
     st.markdown(shown["summary"])
     st.divider()
-    st.caption("Tap the robot in the corner to ask anything else about this material.")
+    st.markdown(
+        '<p class="caption-line">Tap the robot in the corner to ask anything else about this material.</p>',
+        unsafe_allow_html=True
+    )
+    st.markdown(
+        '<footer class="caption-line">@2027 | Document-Retrieval Augumented Generation | Gemini API | </footer>',
+        unsafe_allow_html=True
+    )
 
 
 # ============================================================
