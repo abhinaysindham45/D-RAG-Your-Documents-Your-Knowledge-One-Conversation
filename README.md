@@ -101,6 +101,10 @@ D-RAG/
 │
 ├── app.py                 # Main Streamlit application
 ├── chat_bot.py            # Floating chatbot interface
+├── design.py              # UI design of the application
+├── ingestion.py           # File and URL validations and truns to clean text
+├── rag_engine.py          # Embedding, Vector Storage, Retrieval and Gemini API call
+├── safety_guardrails.py   # Protects the whole pipeline
 ├── requirements.txt       # Python dependencies
 ├── .env                   # API keys (not committed)
 ├── .gitignore
